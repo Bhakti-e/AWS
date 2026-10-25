@@ -1,146 +1,135 @@
 "use client";
 import { apiFetch } from "@/lib/api";
+import { useEffect, useRef, useState } from "react";
+import { Shield, Download, Bell } from "lucide-react";
 
-import { useEffect, useState } from "react";
-import { Shield, Download, AlertTriangle } from "lucide-react";
-import { motion } from "framer-motion";
-
-interface IsolatedDevice {
-  device_id: string;
-  status: string;
-  quarantine_time: number;
-  last_risk: number;
-  risk_level: string;
-  isolation_time_readable: string;
-  isolation_details: {
-    download_url?: string;
-    forensics_path?: string;
-    isolation_reason?: string;
+type EvidenceReport = {
+  evidence: {
+    attempt_id: string; device_id: string; mode: string; state: string;
+    created_at: string; approved_by: string | null; real_isolation_verified: boolean;
+    events: { timestamp: string; kind: string; state: string;
+      evidence: { message?: string; [key: string]: unknown } }[];
+    limitations: string[];
   };
-}
+  sha256: string; hash_scope: string;
+};
+type IsolationData = {
+  isolated_devices: { device_id: string; verification_status: string }[];
+  enforcement_available: boolean; limitation: string; attempts: EvidenceReport[];
+};
 
 export default function IsolationPage() {
-  const [devices, setDevices] = useState<IsolatedDevice[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState<IsolationData | null>(null);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [sound, setSound] = useState(false);
+  const audio = useRef<AudioContext | null>(null);
+  const soundEnabled = useRef(false);
+  const seen = useRef<Set<string> | null>(null);
 
   useEffect(() => {
-    fetchIsolatedDevices();
-    const interval = setInterval(fetchIsolatedDevices, 5000);
-    return () => clearInterval(interval);
+    let alive = true;
+    const refresh = async () => {
+      try {
+        const response = await apiFetch("/reports-db/isolation/details");
+        const next: IsolationData = await response.json();
+        if (!Array.isArray(next.attempts)) throw new Error("Isolation evidence unavailable");
+        if (!alive) return;
+        const current = new Set<string>();
+        const messages: string[] = [];
+        for (const report of next.attempts) {
+          report.evidence.events.forEach((event, index) => {
+            if (event.kind !== "notification") return;
+            const key = report.evidence.attempt_id + ":" + index;
+            current.add(key);
+            if (seen.current && !seen.current.has(key)) {
+              messages.push(event.evidence.message || "Containment record updated; inspect evidence.");
+            }
+          });
+        }
+        seen.current = current;
+        if (messages.length) {
+          setNotice(messages.join(" "));
+          if (soundEnabled.current && audio.current?.state === "running") {
+            const context = audio.current;
+            const oscillator = context.createOscillator();
+            const gain = context.createGain();
+            oscillator.connect(gain); gain.connect(context.destination);
+            gain.gain.setValueAtTime(0.08, context.currentTime);
+            oscillator.frequency.value = 660;
+            oscillator.start(); oscillator.stop(context.currentTime + 0.2);
+          }
+        }
+        setData(next); setError("");
+      } catch (e) {
+        if (alive) setError(e instanceof Error ? e.message : "Cannot load isolation evidence");
+      }
+    };
+    refresh();
+    const timer = setInterval(refresh, 5000);
+    return () => { alive = false; clearInterval(timer); audio.current?.close(); };
   }, []);
 
-  const fetchIsolatedDevices = async () => {
-    try {
-      const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
-      const res = await apiFetch(`${API_URL}/reports-db/isolation/details`);
-      const data = await res.json();
-      setDevices(data.isolated_devices || []);
-    } catch (error) {
-      console.error("Failed to fetch isolated devices:", error);
-    } finally {
-      setLoading(false);
+  const toggleSound = async () => {
+    if (!sound) {
+      try {
+        if (!audio.current || audio.current.state === "closed") audio.current = new AudioContext();
+        await audio.current.resume();
+      } catch { setError("Notification sound is unavailable in this browser."); return; }
     }
+    soundEnabled.current = !sound;
+    setSound(!sound);
+  };
+  const download = (report: EvidenceReport) => {
+    const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url; anchor.download = "containment-" + report.evidence.attempt_id + ".json";
+    anchor.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const getRiskColor = (level: string) => {
-    switch (level) {
-      case "CRITICAL":
-      case "RED":
-        return "text-destructive";
-      case "HIGH":
-        return "text-warning";
-      default:
-        return "text-muted-foreground";
-    }
-  };
-
-  return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-3xl font-bold text-glow flex items-center space-x-3">
-            <Shield className="w-8 h-8 text-destructive" />
-            <span>Isolated Devices</span>
-          </h1>
-          <p className="text-muted-foreground mt-2">
-            Quarantined threats and forensic reports
-          </p>
-        </div>
-        <div className="glass px-4 py-2 rounded-lg">
-          <span className="text-2xl font-bold">{devices.length}</span>
-          <span className="text-sm text-muted-foreground ml-2">Isolated</span>
-        </div>
-      </div>
-
-      {loading ? (
-        <div className="glass rounded-lg p-12 text-center">
-          <div className="animate-spin w-8 h-8 border-4 border-primary border-t-transparent rounded-full mx-auto"></div>
-          <p className="text-muted-foreground mt-4">Loading isolated devices...</p>
-        </div>
-      ) : devices.length === 0 ? (
-        <div className="glass rounded-lg p-12 text-center">
-          <Shield className="w-16 h-16 text-success mx-auto mb-4" />
-          <h3 className="text-xl font-semibold mb-2">No Isolated Devices</h3>
-          <p className="text-muted-foreground">All devices are operating normally</p>
-        </div>
-      ) : (
-        <div className="grid gap-4">
-          {devices.map((device, index) => (
-            <motion.div
-              key={device.device_id}
-              initial={{ opacity: 0, y: 20 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ delay: index * 0.1 }}
-              className="glass glass-hover rounded-lg p-6 shadow-glow-red"
-            >
-              <div className="flex items-start justify-between">
-                <div className="flex-1">
-                  <div className="flex items-center space-x-3 mb-3">
-                    <AlertTriangle className="w-5 h-5 text-destructive" />
-                    <h3 className="text-lg font-semibold">{device.device_id}</h3>
-                    <span className={`px-2 py-1 rounded text-xs font-medium ${getRiskColor(device.risk_level)}`}>
-                      {device.risk_level}
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-4 text-sm">
-                    <div>
-                      <span className="text-muted-foreground">Status:</span>
-                      <span className="ml-2 font-medium">{device.status}</span>
-                    </div>
-                    <div>
-                      <span className="text-muted-foreground">Risk Score:</span>
-                      <span className="ml-2 font-medium">{device.last_risk}/100</span>
-                    </div>
-                    <div>
-                      <span className="text-muted-foreground">Isolated:</span>
-                      <span className="ml-2 font-medium">{device.isolation_time_readable}</span>
-                    </div>
-                    <div>
-                      <span className="text-muted-foreground">Reason:</span>
-                      <span className="ml-2 font-medium">
-                        {device.isolation_details?.isolation_reason || "Critical threat detected"}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                {device.isolation_details?.download_url && (
-                  <a
-                    href={device.isolation_details.download_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="ml-4 px-4 py-2 bg-primary hover:bg-primary/80 rounded-lg flex items-center space-x-2 transition-colors"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span className="text-sm font-medium">Download PDF</span>
-                  </a>
-                )}
-              </div>
-            </motion.div>
-          ))}
-        </div>
-      )}
+  return <div className="space-y-6">
+    <div className="flex flex-wrap items-center justify-between gap-4">
+      <h1 className="text-3xl font-bold flex items-center gap-3"><Shield />Isolation evidence</h1>
+      <button onClick={toggleSound} aria-pressed={sound} className="glass rounded-lg px-4 py-2 flex gap-2">
+        <Bell /> Sound {sound ? "on" : "off"}
+      </button>
     </div>
-  );
+    <div className="border border-amber-500/40 rounded-lg p-4">
+      Live containment is not enabled. No lab-qualified enforcement point is connected.
+      Simulation records never prove that a real device is isolated.
+    </div>
+    {error && <p role="alert" className="text-red-400">Cannot refresh evidence: {error}. Displayed records may be stale.</p>}
+    {notice && <div role="alert" className="glass rounded-lg p-4">{notice}</div>}
+    <p className="text-sm text-muted-foreground">Sound is opt-in and works while this page is open.
+      Reports contain stored events, approval and verification results. No attacker attribution or recovery is inferred.</p>
+    {!data ? <p>Loading isolation records...</p> : <>
+      {data.isolated_devices.length > 0 && <div className="glass rounded-lg p-4">
+        <h2 className="text-lg font-semibold">Unverified legacy records</h2>
+        {data.isolated_devices.map(device => <p key={device.device_id}>
+          {device.device_id}: {device.verification_status}
+        </p>)}
+        <p className="text-sm text-muted-foreground">A historical isolation flag is not verified traffic blocking.</p>
+      </div>}
+      {!data.attempts.length && <div className="glass rounded-lg p-6">
+        No containment attempts recorded. This does not mean every device is safe.
+      </div>}
+      {data.attempts.map(report => <article key={report.evidence.attempt_id} className="glass rounded-lg p-5 space-y-3">
+        <div className="flex flex-wrap justify-between gap-3">
+          <h2 className="font-semibold">{report.evidence.device_id}</h2>
+          <span>{report.evidence.mode.toUpperCase()} / {report.evidence.state}</span>
+        </div>
+        <p>Created: {new Date(report.evidence.created_at).toLocaleString()} · Approved by: {report.evidence.approved_by || "Not approved"}</p>
+        <ol className="space-y-1 text-sm">{report.evidence.events.map((event, index) => <li key={index}>
+          {new Date(event.timestamp).toLocaleString()} — {event.kind}: {event.state}
+          {event.evidence.message && <p>{event.evidence.message}</p>}
+        </li>)}</ol>
+        <button onClick={() => download(report)} className="flex items-center gap-2 text-primary">
+          <Download size={18} /> Download evidence JSON
+        </button>
+        <p className="text-xs text-muted-foreground break-all">SHA-256: {report.sha256}</p>
+        <p className="text-xs text-muted-foreground">{report.hash_scope}</p>
+      </article>)}
+    </>}
+  </div>;
 }
