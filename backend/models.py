@@ -204,3 +204,18 @@ class DiscoveryRun(Base):
     observed_count = Column(Integer, nullable=True)
     observations = Column(JSON, nullable=True)
     error = Column(Text, nullable=True)
+
+
+class ContainmentAttempt(Base):
+    """Audited rehearsals; does not assert live device isolation."""
+    __tablename__ = "containment_attempts"
+    id = Column(String(32), primary_key=True)
+    device_id = Column(String(255), ForeignKey("devices.device_id"), nullable=False)
+    mode = Column(String(32), nullable=False)
+    state = Column(String(32), nullable=False)
+    created_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    approved_by = Column(String(100), nullable=True)
+    approved_at = Column(DateTime, nullable=True)
+    plan = Column(JSON, nullable=False)
+    events = Column(JSON, nullable=False)

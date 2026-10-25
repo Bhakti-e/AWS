@@ -275,3 +275,33 @@ def test_remote_client_cannot_use_local_view(application):
         await app(dict(scope, client=("192.0.2.20", 12345)), receive, send)
     with TestClient(remote) as client:
         assert client.get("/devices/", headers=LOCAL_HEADERS).status_code == 403
+
+
+def test_isolation_records_never_present_simulation_as_real(application):
+    from backend.database import SessionLocal
+    from backend.models import Device, ContainmentAttempt
+    from backend.containment import preview
+    client, _ = application
+    with SessionLocal() as db:
+        device = Device(device_id="containment-api-fixture", ip_address="192.168.50.10",
+                        quarantined=1, status="ISOLATED")
+        db.add(device)
+        db.commit()
+        attempt = preview(db, device.device_id, ["192.168.50.20"], "API fixture")
+        try:
+            response = client.get("/reports-db/isolation/details", headers=LOCAL_HEADERS)
+            assert response.status_code == 200
+            data = response.json()
+            assert data["enforcement_available"] is False
+            legacy = next(d for d in data["isolated_devices"] if d["device_id"] == device.device_id)
+            assert legacy["verification_status"] == "UNVERIFIED_LEGACY_RECORD"
+            assert legacy["real_isolation_verified"] is False
+            assert legacy["backup_location"] is None
+            record = next(r for r in data["attempts"] if r["evidence"]["attempt_id"] == attempt.id)
+            assert record["evidence"]["mode"] == "simulation"
+            assert record["evidence"]["real_isolation_verified"] is False
+            assert record["evidence"]["analyst_conclusion"] is None
+        finally:
+            db.delete(attempt)
+            db.delete(device)
+            db.commit()

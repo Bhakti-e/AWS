@@ -158,12 +158,14 @@ def get_isolation_details(db: Session = Depends(get_db)):
         isolation_info = {
             "device_id": device.device_id,
             "status": device.status,
+            "verification_status": "UNVERIFIED_LEGACY_RECORD",
+            "real_isolation_verified": False,
             "quarantine_time": device.quarantine_time.timestamp() if device.quarantine_time else None,
             "last_risk": device.risk_score,
             "risk_level": device.risk_level,
             "last_alert_id": device.alerts[0].id if device.alerts else None,
             "isolation_details": device.isolation_details or {},
-            "backup_location": f"backups/{device.device_id}/",
+            "backup_location": None,
             "forensics_available": bool(device.isolation_details and device.isolation_details.get("forensics_collected"))
         }
         
@@ -174,9 +176,15 @@ def get_isolation_details(db: Session = Depends(get_db)):
         
         isolation_list.append(isolation_info)
     
+    from ..containment import report
+    attempts = db.query(models.ContainmentAttempt).order_by(
+        models.ContainmentAttempt.created_at.desc()).limit(50).all()
     return {
         "count": len(isolation_list),
-        "isolated_devices": isolation_list
+        "isolated_devices": isolation_list,
+        "enforcement_available": False,
+        "limitation": "No lab-qualified live enforcement adapter. Legacy flags do not prove isolation.",
+        "attempts": [report(attempt) for attempt in attempts],
     }
 
 
