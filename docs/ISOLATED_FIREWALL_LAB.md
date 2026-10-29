@@ -1,7 +1,35 @@
 # Real firewall verification in an isolated Linux lab
 
-Status: implementation and offline checks only until an actual VM run produces
-LAB_VERIFIED evidence. This does not enable production device containment.
+Status: one real Kali VM run returned LAB_VERIFIED; its saved evidence was
+reviewed on 2026-10-30. This does not enable production device containment.
+
+## Recorded lab result
+Runner commit: f1bebad3c403f0af4539493a207e552cce9b8ade.
+The user authenticated sudo locally; the runner executed real nftables commands.
+
+- Baseline: 4/4 new TCP echo connections succeeded (both directions, IPv4/IPv6).
+- Containment: 4/4 connection attempts timed out while listeners remained alive.
+- Readback: inet input/output hooks had drop policies and explicit counted drops.
+- Drop counters after probes: input 6 packets/424 bytes; output 9 packets/696 bytes.
+  These are aggregate counters, not per-flow packet attribution.
+- Rollback: lab table removed; 4/4 new TCP echo connections succeeded again.
+- Cleanup: both owned namespaces deleted; final namespace list empty; no cleanup errors.
+- Result: LAB_VERIFIED, cleanup_verified=true.
+- Evidence canonical SHA-256:
+  8f74cd05c8296d740490849c2fc675d8216b9658e75f11ec0a85902fc5c7519f.
+  Independently recomputed from the copied JSON and matched; not an authenticity signature.
+- Guest-recorded interval: 2026-10-29T19:14:39.756843+00:00 through
+  2026-10-29T19:14:46.507487+00:00. Guest clock synchronization was not independently verified.
+- Raw JSON remains local and untracked under
+  .venv-offline/lab-results/avighna-lab-evidence-20261030-01.json.
+  It is deliberately excluded from Git as execution evidence/log data.
+
+The configured Python suite previously passed 151 tests with 8 dependency
+deprecation warnings; the frontend API suite passed 5 tests. Those automated
+checks and this real lab run establish different things. This result is NOT
+evidence that an actual home device is isolated or that malware cannot spread.
+Production adapter integration, established TCP, UDP, alternate interfaces,
+management-channel survival and end-to-end user acceptance remain pending.
 
 ## Scope
 scripts/containment_lab.py creates two fresh Linux network namespaces with a
