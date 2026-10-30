@@ -1,7 +1,7 @@
 """Real nftables test, restricted to two newly-created Linux network namespaces.
 
 No home devices, physical interfaces, host firewall or routing are changed.
-Run in an authorized disposable Linux VM. Results cover NEW TCP connections
+Run in an authorized disposable Linux VM. Results cover new/established TCP and UDP echo traffic
 over the two lab interfaces only; they are not whole-network certification.
 """
 import argparse
@@ -32,26 +32,38 @@ RULES = """table inet avighna_lab {
 """
 SERVER = """
 import socket, threading, time
-def serve(family, address):
-    s = socket.socket(family)
+def handle(c):
+    c.settimeout(120)
+    try:
+        while True:
+            data = c.recv(4096)
+            if not data:
+                break
+            c.sendall(data)
+    except OSError:
+        pass
+    finally:
+        c.close()
+def serve(family, address, kind):
+    s = socket.socket(family, kind)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     if family == socket.AF_INET6:
         s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
     s.bind((address, 45873))
-    s.listen(16)
+    if kind == socket.SOCK_STREAM:
+        s.listen(16)
     def loop():
         while True:
-            c, _ = s.accept()
-            c.settimeout(2)
-            try:
-                c.sendall(c.recv(64))
-            except OSError:
-                pass
-            finally:
-                c.close()
+            if kind == socket.SOCK_STREAM:
+                c, _ = s.accept()
+                threading.Thread(target=handle, args=(c,), daemon=True).start()
+            else:
+                data, peer = s.recvfrom(4096)
+                s.sendto(data, peer)
     threading.Thread(target=loop, daemon=True).start()
-serve(socket.AF_INET, "0.0.0.0")
-serve(socket.AF_INET6, "::")
+for family, address in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        serve(family, address, kind)
 print("READY", flush=True)
 while True:
     time.sleep(1)
@@ -59,7 +71,8 @@ while True:
 CLIENT = """
 import socket, sys
 family = socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET
-s = socket.socket(family)
+kind = socket.SOCK_DGRAM if sys.argv[2] == "UDP" else socket.SOCK_STREAM
+s = socket.socket(family, kind)
 s.settimeout(1.5)
 try:
     s.connect((sys.argv[1], 45873))
@@ -67,9 +80,58 @@ try:
     ok = s.recv(64) == b"avighna-lab"
     print("echo_verified" if ok else "unexpected_reply")
     sys.exit(0 if ok else 3)
+except TimeoutError:
+    print("TimeoutError")
+    sys.exit(2)
+except PermissionError as error:
+    print(type(error).__name__ + ":errno=" + str(error.errno))
+    sys.exit(5 if kind == socket.SOCK_DGRAM and error.errno in (1, 13) else 4)
 except OSError as error:
     print(type(error).__name__)
-    sys.exit(2)
+    sys.exit(4)
+finally:
+    s.close()
+"""
+# One socket per worker, created before blocking and never reconnected.
+PERSISTENT_CLIENT = r"""
+import json, socket, sys, time
+family = socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET
+s = socket.socket(family)
+s.settimeout(5)
+s.connect((sys.argv[1], 45873))
+identity = {"local": list(s.getsockname()), "peer": list(s.getpeername())}
+print(json.dumps({"ready": True, "socket": identity}), flush=True)
+buffer = b""
+try:
+    for line in sys.stdin:
+        phase = line.strip()
+        token = ("avighna-" + phase + "\n").encode()
+        deadline = time.monotonic() + (1.5 if phase == "blocked" else 10)
+        code, detail = 0, "echo_verified"
+        try:
+            s.settimeout(max(0.01, deadline - time.monotonic()))
+            s.sendall(token)
+            while True:
+                if b"\n" in buffer:
+                    received, buffer = buffer.split(b"\n", 1)
+                    if received + b"\n" == token:
+                        break
+                    # A blocked phase's queued bytes may arrive after rollback.
+                    # They cannot count as the restored phase's fresh echo.
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError()
+                s.settimeout(remaining)
+                data = s.recv(4096)
+                if not data:
+                    raise ConnectionError("Connection closed")
+                buffer += data
+        except TimeoutError:
+            code, detail = 2, "TimeoutError"
+        except OSError as error:
+            code, detail = 4, type(error).__name__
+        print(json.dumps({"returncode": code, "detail": detail, "socket": identity}), flush=True)
 finally:
     s.close()
 """
@@ -118,14 +180,15 @@ class Lab:
         self.target, self.peer = "avgh-t-" + suffix, "avgh-p-" + suffix
         self.created = []
         self.servers = []
+        self.connections = []
         self.evidence = {
-            "schema_version": 1, "mode": "real_isolated_lab", "started_at": timestamp(),
+            "schema_version": 2, "mode": "real_isolated_lab", "started_at": timestamp(),
             "status": "NOT_COMPLETED", "target_namespace": self.target,
             "peer_namespace": self.peer, "events": [], "cleanup_verified": False,
-            "scope": "New bidirectional TCP echo connections, IPv4 and IPv6, in two disposable namespaces",
+            "scope": "New/established TCP and UDP echo traffic, both directions, IPv4/IPv6, in two disposable namespaces",
             "limitations": [
                 "No real user device was isolated.",
-                "Established flows, UDP, other interfaces, VLANs and production management channels are NOT tested.",
+                "Other interfaces, VLANs, Layer-2 traffic and production management channels are NOT tested.",
                 "No detection accuracy, malware removal or data recovery is established.",
                 "Verification applies only at the recorded times and to the recorded lab topology.",
             ],
@@ -178,38 +241,100 @@ class Lab:
                 raise RuntimeError("Lab echo server did not start.")
         self.record("topology_verified", external_connection=False)
 
-    def probes(self, phase, blocked):
-        if any(p.poll() is not None for p in self.servers):
-            raise RuntimeError("Echo server exited; failure cannot establish blocking.")
-        results = []
-        for ns, destination, direction in (
+    def cases(self):
+        return (
             (self.target, "192.0.2.2", "target_to_peer"),
             (self.peer, "192.0.2.1", "peer_to_target"),
             (self.target, "fd42:6176:6967::2", "target_to_peer"),
             (self.peer, "fd42:6176:6967::1", "peer_to_target"),
-        ):
-            r = self.inside(ns, [sys.executable, "-c", CLIENT, destination], check=False)
-            expected = r.returncode == (2 if blocked else 0)
-            results.append({"direction": direction, "destination": destination,
-                            "family": "IPv6" if ":" in destination else "IPv4",
-                            "returncode": r.returncode, "detail": r.stdout.strip(),
-                            "expectation_met": expected})
+        )
+
+    def check_servers(self):
+        if any(p.poll() is not None for p in self.servers):
+            raise RuntimeError("Echo server exited; failure cannot establish blocking.")
+
+    def probes(self, phase, blocked):
+        self.check_servers()
+        results = []
+        for protocol in ("TCP", "UDP"):
+            for ns, destination, direction in self.cases():
+                r = self.inside(ns, [sys.executable, "-c", CLIENT, destination, protocol], check=False)
+                expected = r.returncode == (2 if blocked else 0)
+                if blocked and protocol == "UDP" and direction == "target_to_peer":
+                    # Linux can reject a local UDP send immediately when OUTPUT drops it.
+                    # Readback and positive drop counters are still required by execute().
+                    expected = expected or r.returncode == 5
+                results.append({"direction": direction, "destination": destination,
+                                "protocol": protocol,
+                                "family": "IPv6" if ":" in destination else "IPv4",
+                                "returncode": r.returncode, "detail": r.stdout.strip(),
+                                "expectation_met": expected})
         self.record("traffic_probes", phase=phase, results=results)
         if not all(p["expectation_met"] for p in results):
             raise RuntimeError("Traffic test did not match expected " + phase + " behavior.")
-        # Namespace control is independent of lab networking; not a production agent channel.
+        self.check_servers()
+        # This is not a production agent channel.
         self.inside(self.target, [sys.executable, "-c", "print('out_of_band_control_available')"])
+
+    def worker_reply(self, process):
+        ready, _, _ = select.select([process.stdout], [], [], 12)
+        if not ready:
+            raise RuntimeError("Persistent TCP worker did not respond.")
+        line = process.stdout.readline()
+        if not line:
+            raise RuntimeError("Persistent TCP worker exited.")
+        return json.loads(line)
+
+    def start_connections(self):
+        for ns, destination, direction in self.cases():
+            if ns not in self.created:
+                raise ValueError("Refusing persistent client outside owned namespaces.")
+            process = subprocess.Popen(
+                ["ip", "netns", "exec", ns, sys.executable, "-u", "-c", PERSISTENT_CLIENT, destination],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, shell=False)
+            entry = {"process": process, "destination": destination, "direction": direction}
+            self.connections.append(entry)
+            ready = self.worker_reply(process)
+            if ready.get("ready") is not True or not ready.get("socket"):
+                raise RuntimeError("Persistent TCP connection was not established.")
+            entry["socket"] = ready["socket"]
+        self.persistent_probes("baseline", False)
+
+    def persistent_probes(self, phase, blocked):
+        self.check_servers()
+        if len(self.connections) != 4:
+            raise RuntimeError("All four persistent TCP connections are required.")
+        results = []
+        for entry in self.connections:
+            process = entry["process"]
+            if process.poll() is not None:
+                raise RuntimeError("Persistent client exited; not proof of blocking.")
+            process.stdin.write(phase + "\n")
+            process.stdin.flush()
+            reply = self.worker_reply(process)
+            expected = (reply.get("returncode") == (2 if blocked else 0)
+                        and reply.get("socket") == entry["socket"])
+            results.append({"direction": entry["direction"], "destination": entry["destination"],
+                            "family": "IPv6" if ":" in entry["destination"] else "IPv4",
+                            "protocol": "established_TCP", **reply, "expectation_met": expected})
+        self.record("persistent_traffic_probes", phase=phase, results=results)
+        if not all(r["expectation_met"] for r in results):
+            raise RuntimeError("Established TCP did not match expected " + phase + " behavior.")
+        self.check_servers()
 
     def execute(self):
         try:
             self.setup()
             self.probes("baseline", False)
+            self.start_connections()
             self.inside(self.target, ["nft", "-c", "-f", "-"], stdin=RULES)
             self.inside(self.target, ["nft", "-f", "-"], stdin=RULES)
             snapshot = json.loads(self.inside(self.target, ["nft", "-j", "list", "table", "inet", TABLE]).stdout)
             if not validate_rules(snapshot):
                 raise RuntimeError("Firewall rule readback mismatch.")
             self.probes("blocked", True)
+            self.persistent_probes("blocked", True)
             snapshot = json.loads(self.inside(self.target, ["nft", "-j", "list", "table", "inet", TABLE]).stdout)
             if not validate_rules(snapshot, require_hits=True):
                 raise RuntimeError("Missing inbound/outbound firewall drop counters.")
@@ -219,6 +344,7 @@ class Lab:
             if any(o.get("table", {}).get("name") == TABLE for o in remaining.get("nftables", [])):
                 raise RuntimeError("Lab firewall table still exists.")
             self.probes("restored", False)
+            self.persistent_probes("restored", False)
             self.evidence["status"] = "LAB_VERIFIED"
         except (Exception, KeyboardInterrupt) as error:
             self.evidence["status"] = "FAILED"
@@ -230,7 +356,7 @@ class Lab:
 
     def cleanup(self):
         errors = []
-        for process in self.servers:
+        for process in [e["process"] for e in self.connections] + self.servers:
             try:
                 if process.poll() is None:
                     process.terminate()
